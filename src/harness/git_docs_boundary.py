@@ -318,8 +318,12 @@ def verify(
     try:
         paths = tuple(sorted({valid_path(p) for p in paths}))
         report["scope"]["paths"] = list(paths)
+        if mode == "worktree":
+            if base is not None or head is not None or index_path is not None:
+                raise CheckError("worktree mode does not accept base/head/index_path")
+            return _verify_worktree(Git(root, budget), report, paths)
         if mode not in {"index", "range"}:
-            raise CheckError("unsupported mode; worktree snapshots are unavailable")
+            raise CheckError("unsupported mode")
         if mode == "index" and (base is not None or head is not None):
             raise CheckError("index mode does not accept base/head")
         if mode != "index" and index_path is not None:
@@ -403,4 +407,265 @@ def verify(
         report["verdict"] = "FAIL" if report["findings"] else "PASS"
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         report["errors"].append(str(exc))
+    return report
+
+
+def _worktree_check_deadline(git):
+    remaining = git.deadline - time.monotonic()
+    if remaining <= 0:
+        raise CheckError("worktree observation budget expired")
+    return remaining
+
+
+_WORKTREE_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])\Z", re.IGNORECASE)
+
+def _worktree_reject_name(component):
+    if component.casefold() in ("", ".", "..", ".git"):
+        raise CheckError("empty or non-simple path component")
+    if component.endswith((".", " ")):
+        raise CheckError("component ends with a dot or space")
+    if any(ch in component for ch in ':*?"<>|'):
+        raise CheckError("component contains a reserved or nonportable character")
+    if _WORKTREE_RESERVED.fullmatch(component.split(".", 1)[0].rstrip()):
+        raise CheckError("component is a reserved Windows device name")
+    if any(ord(ch) < 0x20 for ch in component):
+        raise CheckError("component contains a control character")
+    return component
+
+
+def _worktree_validate_paths(paths):
+    if not isinstance(paths, (tuple, list, set, frozenset)) or len(paths) == 0:
+        raise CheckError("paths must be a nonempty collection of exact paths")
+    out = {}
+    for raw in paths:
+        path = valid_path(raw)
+        for part in path.split("/"):
+            _worktree_reject_name(part)
+        key = path.casefold()
+        if key in out and out[key] != path:
+            raise CheckError("ambiguous case-insensitive duplicate path")
+        out[key] = path
+    return tuple(sorted(out.values()))
+
+
+def _worktree_lstat_or_none(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _worktree_is_symlink_or_reparse(info):
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _worktree_snapshot(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _worktree_walk_parents(git, root, head, path):
+    """Reject ambiguous canonical aliases and unsafe symlinks/reparse points in parents.
+
+    Returns True if the full parent chain exists and is safe, False if any parent is absent.
+    """
+    _worktree_check_deadline(git)
+    parents = path.split("/")[:-1]
+    # Overlapping ls-tree pathspecs also return siblings of the selected path.
+    for end in range(1, len(parents) + 1):
+        prefix = "/".join(parents[:end])
+        fields = nul_fields(git.run("ls-tree", "-z", head, "--", prefix))
+        for field in fields:
+            meta, sep, name = field.partition("\t")
+            parts = meta.split(" ")
+            if (
+                not sep or name != prefix or len(parts) != 3
+                or parts[:2] != ["040000", "tree"] or not SHA.fullmatch(parts[2])
+            ):
+                raise CheckError("selected file has a non-directory ancestor in HEAD")
+    current = root
+    for part in parents:
+        current = current / part
+        info = _worktree_lstat_or_none(current)
+        if info is None:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise CheckError(f"parent component is not a directory: {part}")
+        if _worktree_is_symlink_or_reparse(info):
+            raise CheckError(f"parent component is a symlink or reparse point: {part}")
+        if _worktree_lstat_or_none(current / ".git") is not None:
+            raise CheckError("nested Git worktree is outside the selected snapshot")
+        resolved = current.resolve()
+        if str(resolved) != str(current):
+            raise CheckError(f"ambiguous parent component (symlink/reparse): {part}")
+    return True
+
+
+def _worktree_read_leaf(git, full):
+    before = _worktree_lstat_or_none(full)
+    if before is None:
+        return ("absent", None)
+    if not stat.S_ISREG(before.st_mode):
+        raise CheckError("selected path is not a regular file")
+    if _worktree_is_symlink_or_reparse(before):
+        raise CheckError("selected path is a symlink or reparse point")
+    if str(full.resolve(strict=True)) != str(full):
+        raise CheckError("ambiguous selected path spelling")
+    if before.st_size > 16 * 1024 * 1024:
+        raise CheckError("selected file exceeds the 16 MiB per-file limit")
+    before_id = _worktree_snapshot(before)
+    chunks = []
+    total = 0
+    try:
+        with open(full, "rb") as handle:
+            _worktree_check_deadline(git)
+            after_fd = os.fstat(handle.fileno())
+            if _worktree_snapshot(after_fd) != before_id:
+                raise CheckError("selected file identity changed before reading")
+            while True:
+                _worktree_check_deadline(git)
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > before.st_size:
+                    raise CheckError("selected file grew during read")
+                chunks.append(chunk)
+            _worktree_check_deadline(git)
+            after_fd2 = os.fstat(handle.fileno())
+            if _worktree_snapshot(after_fd2) != before_id:
+                raise CheckError("selected file identity changed after reading")
+    except OSError as exc:
+        raise CheckError(f"cannot read {full!s}: {exc}") from exc
+    finally:
+        _worktree_check_deadline(git)
+    after = _worktree_lstat_or_none(full)
+    if after is None:
+        raise CheckError("selected file disappeared after read")
+    if _worktree_snapshot(after) != before_id:
+        raise CheckError("selected file identity changed after read")
+    if total != before.st_size:
+        raise CheckError("selected file length disagrees with its observed size")
+    return ("present", b"".join(chunks))
+
+
+def _worktree_ls_tree_entry(git, head, path):
+    _worktree_check_deadline(git)
+    fields = nul_fields(git.run("ls-tree", "-z", head, "--", path))
+    if not fields:
+        return None
+    if len(fields) != 1:
+        raise CheckError("missing or ambiguous HEAD tree entry")
+    meta, sep, found = fields[0].partition("\t")
+    parts = meta.split(" ")
+    if not sep or found != path or len(parts) != 3 or not SHA.fullmatch(parts[2]):
+        raise CheckError("invalid ls-tree entry for selected path")
+    mode, _, object_id = parts
+    if mode not in ("100644", "100755"):
+        raise CheckError("selected path is a tree, gitlink, symlink or special entry in HEAD")
+    if git.line("cat-file", "-t", object_id) != "blob":
+        raise CheckError("non-blob object for selected regular-file entry")
+    return object_id
+
+
+def _worktree_baseline_bytes(git, object_id):
+    _worktree_check_deadline(git)
+    size_text = git.line("cat-file", "-s", object_id)
+    if not re.fullmatch(r"[0-9]+", size_text):
+        raise CheckError("invalid blob size")
+    if int(size_text) > 16 * 1024 * 1024:
+        raise CheckError("baseline blob exceeds the 16 MiB per-file limit")
+    raw = git.run("cat-file", "blob", object_id)
+    if len(raw) != int(size_text):
+        raise CheckError("baseline blob length mismatch")
+    return raw
+
+
+def _worktree_is_docs(path):
+    lower = path.lower()
+    return (lower.startswith("docs/")
+            or lower.startswith(".agents/skills/")
+            or lower.startswith(".claude/skills/")
+            or lower == "claude.md")
+
+
+def worktree_observation(git, head, paths):
+    head = git.commit(head)
+    selected = _worktree_validate_paths(paths)
+
+    changes = []
+    updated = set()
+    fingerprint_parts = {}
+
+    for path in selected:
+        _worktree_check_deadline(git)
+        object_id = _worktree_ls_tree_entry(git, head, path)
+        baseline = _worktree_baseline_bytes(git, object_id) if object_id is not None else None
+        parents_exist = _worktree_walk_parents(git, git.root, head, path)
+        state, data = _worktree_read_leaf(git, git.root / path) if parents_exist else ("absent", None)
+
+        if state == "present":
+            disk_bytes = data
+            disk_kind = "empty" if not disk_bytes else "nonempty"
+            changed = baseline is None or disk_bytes != baseline
+            kind = "A" if baseline is None else ("M" if changed else None)
+            if kind is not None:
+                changes.append({"kind": kind, "path": path, "source": None})
+                if changed and disk_kind == "nonempty" and _worktree_is_docs(path):
+                    updated.add(path)
+            fingerprint_parts[path] = {
+                "baseline": object_id,
+                "disk": "present",
+                "digest": digest(disk_bytes),
+                "type": disk_kind,
+            }
+        else:  # absent
+            if baseline is None:
+                raise CheckError(f"selected path absent from both HEAD and disk: {path}")
+            changes.append({"kind": "D", "path": path, "source": None})
+            fingerprint_parts[path] = {
+                "baseline": object_id,
+                "disk": "absent",
+                "digest": None,
+                "type": None,
+            }
+
+    changes.sort(key=lambda change: change["path"])
+    updated = frozenset(updated)
+
+    payload = {"head": head, "files": fingerprint_parts}
+    fingerprint = digest(json.dumps(payload, ensure_ascii=True, sort_keys=True).encode())
+    return changes, updated, fingerprint
+
+
+def _verify_worktree(git, report, paths):
+    locations = git.locations()
+    head = git.current_head()
+    changes, updated, fingerprint = worktree_observation(git, head, paths)
+    report.update(
+        checked_root=str(git.root),
+        git_dir=locations[0],
+        git_common_dir=locations[1],
+        head=head,
+        changes=changes,
+        comparison_policy="worktree_head_delta",
+    )
+    report["findings"] = policy.evaluate({change["path"] for change in changes}, updated)
+    if worktree_observation(git, head, paths)[2] != fingerprint:
+        raise CheckError("worktree changed during check")
+    if git.current_head() != head or git.locations() != locations:
+        raise CheckError("worktree HEAD or Git locations changed during check")
+    if digest(Path(policy.__file__).with_name("git_docs_rules.json").read_bytes()) != policy.POLICY_SHA256:
+        raise CheckError("policy changed during check; restart checker")
+    _worktree_check_deadline(git)
+    identity = {
+        "mode": "worktree", "root": str(git.root), "locations": locations, "head": head,
+        "paths": paths, "observation": fingerprint, "policy": policy.POLICY_SHA256,
+    }
+    report["snapshot"] = {"stable": True, "id": digest(json.dumps(
+        identity, ensure_ascii=True, sort_keys=True).encode())}
+    report["verdict"] = "FAIL" if report["findings"] else "PASS"
     return report

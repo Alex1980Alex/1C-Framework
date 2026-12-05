@@ -29,8 +29,27 @@ def event_inputs(name, event):
             raise ValueError("missing PR endpoints")
         base, head = base.get("sha"), head.get("sha")
     elif name == "push":
-        if event.get("deleted") is not False or event.get("created") is not False:
-            raise ValueError("created/deleted push is unsupported")
+        if (
+            event.get("created") is not False
+            or event.get("deleted") is not False
+            or event.get("forced") is not False
+        ):
+            raise ValueError("non-regular push is unsupported")
+        ref = event.get("ref")
+        if type(ref) is not str or not ref.startswith("refs/heads/"):
+            raise ValueError("non-branch push ref is unsupported")
+        suffix = ref[len("refs/heads/"):]
+        if (
+            suffix.endswith(".")
+            or ".." in suffix
+            or any(
+                not re.fullmatch(r"[A-Za-z0-9._-]+", component)
+                or component.startswith(".")
+                or component.endswith(".lock")
+                for component in suffix.split("/")
+            )
+        ):
+            raise ValueError("invalid branch ref")
         base, head = event.get("before"), event.get("after")
     else:
         raise ValueError("unsupported event")
@@ -41,6 +60,8 @@ def event_inputs(name, event):
             or set(value) == {"0"}
         ):
             raise ValueError("full nonzero event SHA required")
+    if name == "push" and len(base) != len(head):
+        raise ValueError("push endpoint SHA lengths differ")
     return base, head
 
 

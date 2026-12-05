@@ -42,7 +42,7 @@ def main(argv=None):
     try:
         parser = _Parser(description=__doc__)
         parser.add_argument("--root", required=True)
-        parser.add_argument("--mode", required=True, choices=("index", "range"))
+        parser.add_argument("--mode", required=True, choices=("index", "range", "worktree"))
         parser.add_argument("--base")
         parser.add_argument("--head")
         parser.add_argument("--index-path")

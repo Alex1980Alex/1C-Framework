@@ -236,7 +236,7 @@ def test_actual_cli_v1_and_exit_code(repo, case, code):
         git(root, "add", "--", DOC)
     argv = ["--root", str(root), "--mode", "index"]
     if case == "bad-mode":
-        argv[-1] = "worktree"
+        argv[-1] = "unsupported"
     elif case == "missing-args":
         argv = []
     elif case == "relative-root":

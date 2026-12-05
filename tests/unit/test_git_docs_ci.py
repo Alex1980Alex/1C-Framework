@@ -137,12 +137,38 @@ def test_malformed_or_unsupported_event_is_not_accepted(name, payload):
         CI["event_inputs"](name, payload)
 
 
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"forced": True}, "non-regular"),
+        ({"forced": None}, "non-regular"),
+        ({"ref": "refs/tags/v1"}, "non-branch"),
+        ({"ref": "refs/heads/a/../b"}, "invalid branch"),
+        ({"ref": "refs/heads/a/.private"}, "invalid branch"),
+        ({"ref": "refs/heads/a.lock"}, "invalid branch"),
+        ({"ref": "refs/heads/a."}, "invalid branch"),
+        ({"after": "2" * 64}, "lengths differ"),
+    ],
+)
+def test_push_event_requires_regular_branch_and_matching_digest_width(overrides, error):
+    payload = {
+        "before": "1" * 40, "after": "2" * 40, "created": False,
+        "deleted": False, "forced": False, "ref": "refs/heads/release/minor",
+    }
+    payload.update(overrides)
+    with pytest.raises(ValueError, match=error):
+        CI["event_inputs"]("push", payload)
+
+
 def test_push_requires_ancestor_and_records_original_endpoints(repo):
     root, base, _, head = repo
-    payload = {"before": base, "after": head, "created": False, "deleted": False}
+    payload = {
+        "before": base, "after": head, "created": False, "deleted": False,
+        "forced": False, "ref": "refs/heads/release/minor",
+    }
     result = CI["check"](root, "push", payload)
     assert result["verdict"] == "PASS" and result["comparison_base"] == base
-    payload.update(before=head, after=base, forced=True)
+    payload.update(before=head, after=base)
     result = CI["check"](root, "push", payload)
     assert result["verdict"] == "UNKNOWN" and result["errors"]
 

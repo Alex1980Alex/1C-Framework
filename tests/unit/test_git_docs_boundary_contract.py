@@ -403,3 +403,76 @@ def test_excluded_paths_not_flagged(repo):
 def test_budget_key_present(repo):
     r = verify(repo, "index", budget=10)
     assert "errors" in r
+
+def test_worktree_reads_explicit_new_and_changed_bytes_without_writes(repo):
+    code = AGENTS_SRC + "/snapshot.py"
+    doc = AGENTS_DOC + "/snapshot.md"
+    write(repo / code, "VALUE = 1\n")
+    stage(repo, code)
+    commit(repo)
+    write(repo / code, "VALUE = 2\n")
+    write(repo / doc, "# Snapshot\n")
+    doc_before = (repo / doc).read_bytes()
+    before = fp(repo)
+    missing = verify(repo, "worktree", paths=[code])
+    assert missing["verdict"] == "FAIL"
+    passed = verify(repo, "worktree", paths=[code, doc])
+    assert passed["verdict"] == "PASS" and passed["snapshot"]["stable"]
+    assert passed["comparison_policy"] == "worktree_head_delta"
+    assert passed["index_fingerprint"] is None and passed["author"] == "not_assessed"
+    assert fp(repo) == before
+    assert (repo / doc).read_bytes() == doc_before
+    write(repo / code, "VALUE = 3\n")
+    next_result = verify(repo, "worktree", paths=[code, doc])
+    assert next_result["changes"] == passed["changes"]
+    assert next_result["snapshot"]["id"] != passed["snapshot"]["id"]
+
+
+def test_worktree_ignores_head_siblings_of_selected_ancestors(repo):
+    selected = "tests/unit/note.txt"
+    write(repo / selected, "Old contents\n")
+    write(repo / "tests/sibling.txt", "Outside the selected path\n")
+    stage(repo, "tests")
+    commit(repo)
+    write(repo / selected, "New contents\n")
+    assert verify(repo, "worktree", paths=[selected])["verdict"] == "PASS"
+
+
+def test_worktree_deleted_document_is_not_evidence(repo):
+    code = AGENTS_SRC + "/feature.py"
+    doc = AGENTS_DOC + "/old.md"
+    write(repo / code, "VALUE = 1\n")
+    write(repo / doc, "# Old\n")
+    stage(repo, code, doc)
+    commit(repo)
+    write(repo / code, "VALUE = 2\n")
+    (repo / doc).unlink()
+    result = verify(repo, "worktree", paths=[code, doc])
+    assert result["verdict"] == "FAIL"
+    assert any(change["kind"] == "D" and change["path"] == doc for change in result["changes"])
+
+
+@pytest.mark.parametrize("paths", [[], [".git/HEAD"], ["missing.txt"], ["NUL.txt"]])
+def test_worktree_refuses_incomplete_or_special_selection(repo, paths):
+    result = verify(repo, "worktree", paths=paths)
+    assert result["verdict"] == "UNKNOWN" and not result["snapshot"]["stable"]
+
+
+def test_worktree_refuses_nested_repository_files(repo):
+    nested = repo / "nested"
+    nested.mkdir()
+    git(nested, "init")
+    write(nested / "new.txt", "Nested repository data\n")
+    result = verify(repo, "worktree", paths=["nested/new.txt"])
+    assert result["verdict"] == "UNKNOWN"
+    assert any("nested Git worktree" in error for error in result["errors"])
+
+
+def test_worktree_refuses_files_below_pinned_gitlink(repo):
+    head = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "update-index", "--add", "--cacheinfo", "160000", head, "linked")
+    commit(repo)
+    write(repo / "linked" / "new.txt", "Plain directory in fixture\n")
+    result = verify(repo, "worktree", paths=["linked/new.txt"])
+    assert result["verdict"] == "UNKNOWN"
+    assert any("non-directory ancestor" in error for error in result["errors"])
