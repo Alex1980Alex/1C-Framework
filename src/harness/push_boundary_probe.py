@@ -1,1 +1,1 @@
-# Git docs server probe: unaccompanied code change.
+# Git docs server probe: documented code change.
